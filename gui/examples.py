@@ -225,43 +225,193 @@ go t5 = draw_trajectory(-1.3, 0.7, col5);
 go t6 = draw_trajectory(0.9, -0.7, col6);
 sync();
 """,
-    "Мандельбрум: множество": """\
-func int iterate(double cx, double cy, int max_iter) {
-    double zx = 0.0;
-    double zy = 0.0;
-    double x = 0.0;
-    double y = 0.0;
-    int i = 0;
-    int escaped = 0;
-    while i < max_iter {
-        x = zx * zx - zy * zy + cx;
-        y = 2 * zx * zy + cy;
-        if x * x + y * y > 4 {
-            escaped = 1;
-            i = max_iter;
-        }
-        zx = x;
-        zy = y;
-        i = i + 1;
-    }
-    if escaped == 1 {
-        return 1;
-    }
-    return 0;
+    "Мандельброт: полный экран": """\
+screen(640, 480);
+
+string palette[16];
+palette[0] = "#000814";
+palette[1] = "#001d3d";
+palette[2] = "#003566";
+palette[3] = "#004b87";
+palette[4] = "#0066a8";
+palette[5] = "#0081b0";
+palette[6] = "#2a9d8f";
+palette[7] = "#57cc99";
+palette[8] = "#80ed99";
+palette[9] = "#c7f9cc";
+palette[10] = "#ffd166";
+palette[11] = "#f4a261";
+palette[12] = "#e76f51";
+palette[13] = "#d62828";
+palette[14] = "#9d0208";
+palette[15] = "#370617";
+
+int w = screen_width();
+int h = screen_height();
+int step = view_step();
+double xmin = view_xmin();
+double ymin = view_ymin();
+double xmax = view_xmax();
+double ymax = view_ymax();
+double zoom = view_zoom();
+int max_iter = 32;
+while zoom > 1.0 {
+    max_iter = max_iter + 16;
+    zoom = zoom / 2.0;
+}
+if max_iter > 256 {
+    max_iter = 256;
 }
 
-int gx = 0;
-int gy = 0;
-int max_iter = 30;
-while gx <= 30 {
-    gy = 0;
-    while gy <= 24 {
-        if iterate(gx * 0.1 - 2.0, gy * 0.1 - 1.2, max_iter) == 0 {
-            point((gx * 0.1 - 2.0 + 2) * 200 + 20, (1.2 - (gy * 0.1 - 1.2)) * 150 + 20);
+int px = 0;
+int py = 0;
+int i = 0;
+int hit = 0;
+int escaped = 0;
+double cx = 0.0;
+double cy = 0.0;
+double zx = 0.0;
+double zy = 0.0;
+double x = 0.0;
+double y = 0.0;
+
+while py < h {
+    px = 0;
+    while px < w {
+        cx = xmin + (px + 0.5) * (xmax - xmin) / double(w);
+        cy = ymin + (py + 0.5) * (ymax - ymin) / double(h);
+        zx = 0.0;
+        zy = 0.0;
+        i = 0;
+        hit = 0;
+        escaped = 0;
+        while i < max_iter {
+            x = zx * zx - zy * zy + cx;
+            y = 2.0 * zx * zy + cy;
+            if x * x + y * y > 4.0 {
+                escaped = 1;
+                hit = i;
+                i = max_iter;
+            }
+            zx = x;
+            zy = y;
+            i = i + 1;
         }
-        gy = gy + 1;
+        if escaped == 1 {
+            pixel(px, py, palette[hit % 16]);
+        } else {
+            pixel(px, py, "#000000");
+        }
+        px = px + step;
     }
-    gx = gx + 1;
+    py = py + step;
 }
+""",
+    "Мандельброт: клик — траектория": """\
+screen(640, 480);
+line(120.0, 240.0, 520.0, 240.0);
+line(320.0, 40.0, 320.0, 440.0);
+
+int w = screen_width();
+int h = screen_height();
+double xmin = view_xmin();
+double ymin = view_ymin();
+double xmax = view_xmax();
+double ymax = view_ymax();
+
+func double to_sx(double re) {
+    return (re - xmin) / (xmax - xmin) * double(w);
+}
+
+func double to_sy(double im) {
+    return (im - ymin) / (ymax - ymin) * double(h);
+}
+
+int block = 8;
+int bx = 0;
+int by = 0;
+int px = 0;
+int py = 0;
+int i = 0;
+int escaped = 0;
+double c_x = 0.0;
+double c_y = 0.0;
+double zx = 0.0;
+double zy = 0.0;
+double x = 0.0;
+double y = 0.0;
+string blk_color = "black";
+int n = 0;
+int max_iter = 256;
+double cx = 0.0;
+double cy = 0.0;
+double nx = 0.0;
+double ny = 0.0;
+
+if view_step() == 16 {
+while by < h {
+    bx = 0;
+    while bx < w {
+        c_x = xmin + (bx + block / 2.0) / double(w) * (xmax - xmin);
+        c_y = ymin + (by + block / 2.0) / double(h) * (ymax - ymin);
+        i = 0;
+        escaped = 0;
+        zx = 0.0;
+        zy = 0.0;
+        x = 0.0;
+        y = 0.0;
+        while i < 20 {
+            x = zx * zx - zy * zy + c_x;
+            y = 2.0 * zx * zy + c_y;
+            if x * x + y * y > 4.0 {
+                escaped = 1;
+                i = 20;
+            }
+            zx = x;
+            zy = y;
+            i = i + 1;
+        }
+        if escaped == 1 {
+            blk_color = "red";
+        } else {
+            blk_color = "black";
+        }
+        px = bx;
+        while px < bx + block {
+            py = by;
+            while py < by + block {
+                pixel(px, py, blk_color);
+                py = py + 1;
+            }
+            px = px + 1;
+        }
+        bx = bx + block;
+    }
+    by = by + block;
+}
+}
+
+cx = click_x();
+cy = click_y();
+n = 0;
+max_iter = 256;
+zx = cx;
+zy = cy;
+linewidth(3);
+color("#ffd166");
+while n < max_iter {
+    nx = zx * zx - zy * zy + cx;
+    ny = 2.0 * zx * zy + cy;
+    if nx * nx + ny * ny > 4.0 {
+        n = max_iter;
+    } else {
+        line(to_sx(zx), to_sy(zy), to_sx(nx), to_sy(ny));
+        zx = nx;
+        zy = ny;
+        n = n + 1;
+    }
+}
+color("#ffffff");
+circle(to_sx(cx), to_sy(cy), 5.0);
 """,
 }

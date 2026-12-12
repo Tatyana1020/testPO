@@ -230,6 +230,206 @@ SCREEN_HEIGHT = 480
 DEFAULT_COLOR = "black"
 DEFAULT_LINEWIDTH = 2
 
+#: Пределы, которые защищают GUI от случайного «экран 100000×100000».
+MAX_SCREEN_WIDTH = 1920
+MAX_SCREEN_HEIGHT = 1080
+MAX_SCREEN_PIXELS = MAX_SCREEN_WIDTH * MAX_SCREEN_HEIGHT
+
+#: Начальный вид комплексной плоскости для Мандельброта.
+DEFAULT_VIEW = (-2.0, -1.2, 1.0, 1.2)
+
+#: Имена цветов, которые понимает ``pixel``. Полный список Tk-цветов
+#: остаётся доступен векторным командам через GUI.
+COLOR_NAMES = {
+    "black": (0, 0, 0),
+    "white": (255, 255, 255),
+    "red": (255, 0, 0),
+    "green": (0, 128, 0),
+    "lime": (0, 255, 0),
+    "blue": (0, 0, 255),
+    "yellow": (255, 255, 0),
+    "cyan": (0, 255, 255),
+    "magenta": (255, 0, 255),
+    "orange": (255, 165, 0),
+    "purple": (128, 0, 128),
+    "gray": (128, 128, 128),
+    "grey": (128, 128, 128),
+    "darkgray": (169, 169, 169),
+    "darkgrey": (169, 169, 169),
+    "lightgray": (211, 211, 211),
+    "lightgrey": (211, 211, 211),
+    "navy": (0, 0, 128),
+    "teal": (0, 128, 128),
+    "maroon": (128, 0, 0),
+    "olive": (128, 128, 0),
+}
+
+
+def parse_pixel_color(value: str) -> tuple[int, int, int]:
+    """Разобрать цвет пикселя: ``#rgb``, ``#rrggbb`` или базовое имя."""
+    if not isinstance(value, str):
+        raise CompileRuntimeError("pixel: цвет должен быть строкой")
+    text = value.strip().lower()
+    if text.startswith("#"):
+        digits = text[1:]
+        if len(digits) == 3:
+            try:
+                return tuple(int(char * 2, 16) for char in digits)  # type: ignore[return-value]
+            except ValueError:
+                pass
+        elif len(digits) == 6:
+            try:
+                return (
+                    int(digits[0:2], 16),
+                    int(digits[2:4], 16),
+                    int(digits[4:6], 16),
+                )
+            except ValueError:
+                pass
+        raise CompileRuntimeError(
+            f"pixel: ожидался цвет вида #rrggbb, получено {value!r}"
+        )
+    color = COLOR_NAMES.get(text)
+    if color is None:
+        raise CompileRuntimeError(f"pixel: неизвестный цвет {value!r}")
+    return color
+
+
+class ScreenBuffer:
+    """Пиксельный буфер экрана, общий для машины и её горутин.
+
+    ``pixels`` — плоский массив RGB (по три байта на пиксель). Пока в
+    программе не было ни ``pixel``, ни ``screen``, буфер не выделяется:
+    векторные примеры не должны платить за мегабайты памяти.
+    """
+
+    def __init__(
+        self, width: int = SCREEN_WIDTH, height: int = SCREEN_HEIGHT
+    ) -> None:
+        self.width = width
+        self.height = height
+        self.pixels: bytearray | None = None
+        #: Страйд последнего прохода (1 — честный кадр, >1 — превью).
+        self.step = 1
+        #: Внутренний флаг RenderTask: при уточняющем проходе не стирать
+        #: уже готовые пиксели, чтобы картинка не мигала белым.
+        self.preserve_on_resize = False
+        #: Растёт при изменении буфера; GUI по нему понимает, что пора
+        #: перерисовать картинку.
+        self.revision = 0
+
+    def _blank(self) -> bytearray:
+        return bytearray(b"\xff" * (self.width * self.height * 3))
+
+    def ensure(self) -> bytearray:
+        """Выделить буфер (белый) при первом обращении."""
+        if self.pixels is None:
+            self.pixels = self._blank()
+            self.revision += 1
+        return self.pixels
+
+    def resize(self, width: int, height: int) -> None:
+        if width <= 0 or height <= 0:
+            raise CompileRuntimeError(
+                "screen: ширина и высота должны быть положительными"
+            )
+        if width > MAX_SCREEN_WIDTH or height > MAX_SCREEN_HEIGHT:
+            raise CompileRuntimeError(
+                f"screen: максимум {MAX_SCREEN_WIDTH}×{MAX_SCREEN_HEIGHT}"
+            )
+        if width * height > MAX_SCREEN_PIXELS:
+            raise CompileRuntimeError(
+                f"screen: максимум {MAX_SCREEN_PIXELS} пикселей"
+            )
+        same_size = (self.width, self.height) == (width, height)
+        self.width = width
+        self.height = height
+        if not (self.preserve_on_resize and same_size):
+            self.pixels = self._blank()
+        # step — это страйд текущего прохода рендера; его задаёт GUI через
+        # RenderTask, поэтому screen() в программе его не сбрасывает.
+        self.revision += 1
+
+    def clear(self) -> None:
+        """Залить экран белым, сохранив разрешение."""
+        if self.pixels is not None and not self.preserve_on_resize:
+            self.pixels[:] = b"\xff" * len(self.pixels)
+        self.revision += 1
+
+    def set_pixel(self, x: int, y: int, rgb: tuple[int, int, int]) -> None:
+        if not (0 <= x < self.width and 0 <= y < self.height):
+            return  # как и векторные фигуры, пиксель за границей обрезается
+        pixels = self.ensure()
+        offset = (y * self.width + x) * 3
+        pixels[offset] = rgb[0]
+        pixels[offset + 1] = rgb[1]
+        pixels[offset + 2] = rgb[2]
+        self.revision += 1
+
+
+class Viewport:
+    """Окно комплексной плоскости и параметры текущего прохода рендера.
+
+    Живёт в ядре, потому что обращения ``view_xmin()`` и родственные —
+    обычные builtins языка. GUI владеет объектом и меняет поля при
+    навигации; программа только читает их.
+    """
+
+    def __init__(
+        self,
+        xmin: float = DEFAULT_VIEW[0],
+        ymin: float = DEFAULT_VIEW[1],
+        xmax: float = DEFAULT_VIEW[2],
+        ymax: float = DEFAULT_VIEW[3],
+    ) -> None:
+        self.xmin = float(xmin)
+        self.ymin = float(ymin)
+        self.xmax = float(xmax)
+        self.ymax = float(ymax)
+        self.step = 1
+        self.zoom = 1.0
+
+    def reset(self) -> None:
+        self.xmin, self.ymin, self.xmax, self.ymax = DEFAULT_VIEW
+        self.step = 1
+        self.zoom = 1.0
+
+    @property
+    def width(self) -> float:
+        return self.xmax - self.xmin
+
+    @property
+    def height(self) -> float:
+        return self.ymax - self.ymin
+
+
+class Pointer:
+    """Последняя точка, по которой кликнули на холсте.
+
+    Хранится в координатах комплексной плоскости, поэтому траектория
+    остаётся привязанной к выбранной точке при панорамировании и зуме.
+    По умолчанию — центр начального вида.
+    """
+
+    def __init__(self) -> None:
+        self.x = (DEFAULT_VIEW[0] + DEFAULT_VIEW[2]) / 2.0
+        self.y = (DEFAULT_VIEW[1] + DEFAULT_VIEW[3]) / 2.0
+        self.ready = False
+        self.revision = 0
+
+    def set(self, x: float, y: float) -> None:
+        self.x = float(x)
+        self.y = float(y)
+        self.ready = True
+        self.revision += 1
+
+    def reset(self) -> None:
+        self.x = (DEFAULT_VIEW[0] + DEFAULT_VIEW[2]) / 2.0
+        self.y = (DEFAULT_VIEW[1] + DEFAULT_VIEW[3]) / 2.0
+        self.ready = False
+        self.revision += 1
+
+
 #: Функции рисования: имя -> число аргументов.
 #:
 #: В отличие от ``BUILTIN_FUNCTIONS``, они не вызываются как Python-функции:
@@ -244,6 +444,24 @@ DRAW_FUNCTIONS = {
     "rect": 4,
     "circle": 3,
     "text": 3,
+    "screen": 2,
+    "pixel": 3,
+}
+
+#: Функции чтения состояния экрана и вида. Они не рисуют, а возвращают
+#: число, поэтому проверяются как обычные CALL-функции.
+VIEW_FUNCTIONS: dict[str, Type] = {
+    "screen_width": Type.INT,
+    "screen_height": Type.INT,
+    "view_xmin": Type.DOUBLE,
+    "view_ymin": Type.DOUBLE,
+    "view_xmax": Type.DOUBLE,
+    "view_ymax": Type.DOUBLE,
+    "view_zoom": Type.DOUBLE,
+    "view_step": Type.INT,
+    "click_x": Type.DOUBLE,
+    "click_y": Type.DOUBLE,
+    "click_ready": Type.INT,
 }
 
 #: Имена встроенных функций — их нельзя перекрыть пользовательскими.
@@ -251,6 +469,7 @@ BUILTIN_NAMES = (
     frozenset(BUILTIN_FUNCTIONS)
     | frozenset(CONVERT_FUNCTIONS)
     | frozenset(DRAW_FUNCTIONS)
+    | frozenset(VIEW_FUNCTIONS)
     | {"print", "input", "sync", "kill"}
 )
 
@@ -470,6 +689,9 @@ class Compiler:
                 )
             self._require_numeric(name, arg_types[1], 2)
             return Type.INT
+        if name in VIEW_FUNCTIONS:
+            self._check_arity(name, arg_types, 0)
+            return VIEW_FUNCTIONS[name]
         # Неизвестная функция: подставляется при запуске.
         return Type.INT
 
@@ -564,6 +786,24 @@ class Compiler:
                     f"Аргумент 3 функции '{name}' должен иметь тип string, "
                     f"получено {arg_types[2]}"
                 )
+            return
+        if name == "pixel":
+            for index in (1, 2):
+                self._require_numeric(name, arg_types[index - 1], index)
+            if arg_types[2] is not Type.STRING:
+                self._fail_type(
+                    f"Аргумент 3 функции '{name}' должен иметь тип string, "
+                    f"получено {arg_types[2]}"
+                )
+            return
+        if name == "screen":
+            # Разрешение — целые числа; double здесь почти наверняка ошибка.
+            for index, arg_type in enumerate(arg_types, 1):
+                if arg_type is not Type.INT:
+                    self._fail_type(
+                        f"Аргумент {index} функции '{name}' должен иметь тип "
+                        f"int, получено {arg_type}"
+                    )
             return
         for index, arg_type in enumerate(arg_types, 1):
             self._require_numeric(name, arg_type, index)
@@ -1549,6 +1789,9 @@ class Machine:
         input_lines: deque[str] | None = None,
         input_provider: Callable[[], str | None] | None = None,
         drawings: list[dict] | None = None,
+        screen: ScreenBuffer | None = None,
+        view: Viewport | None = None,
+        pointer: Pointer | None = None,
     ) -> None:
         self.code = code
         # Глобальная область. Никогда не переприсваивается: локальные
@@ -1560,6 +1803,23 @@ class Machine:
         self.functions = dict(BUILTIN_FUNCTIONS)
         if functions:
             self.functions.update(functions)
+        # Чтение состояния экрана/вида — обычные CALL-функции, но им нужен
+        # доступ к этой машине, поэтому они привязываются здесь.
+        self.functions.update(
+            {
+                "screen_width": self._screen_width,
+                "screen_height": self._screen_height,
+                "view_xmin": self._view_xmin,
+                "view_ymin": self._view_ymin,
+                "view_xmax": self._view_xmax,
+                "view_ymax": self._view_ymax,
+                "view_zoom": self._view_zoom,
+                "view_step": self._view_step,
+                "click_x": self._click_x,
+                "click_y": self._click_y,
+                "click_ready": self._click_ready,
+            }
+        )
         self.max_steps = max_steps
         self.stack: list = []
         self.pc = 0
@@ -1574,6 +1834,11 @@ class Machine:
         self.drawings: list[dict] = [] if drawings is None else drawings
         self.pen_color = DEFAULT_COLOR
         self.pen_width = DEFAULT_LINEWIDTH
+        # Пиксельный экран и вид общие с горутинами: передаются по ссылке.
+        self.screen = screen if screen is not None else ScreenBuffer()
+        self.view = view if view is not None else Viewport()
+        self.pointer = pointer if pointer is not None else Pointer()
+        self._pixel_color_cache: dict[str, tuple[int, int, int]] = {}
         self.frames: list[Frame] = []
         self.goroutines = (
             goroutines if goroutines is not None else GoroutineRegistry()
@@ -1647,6 +1912,7 @@ class Machine:
         # горутинами.
         self.output.clear()
         self.drawings.clear()
+        self.screen.clear()
         self.pen_color = DEFAULT_COLOR
         self.pen_width = DEFAULT_LINEWIDTH
         self.frames.clear()
@@ -1740,6 +2006,23 @@ class Machine:
             "drawings": [dict(command) for command in self.drawings],
             "pen_color": self.pen_color,
             "pen_width": self.pen_width,
+            "screen_width": self.screen.width,
+            "screen_height": self.screen.height,
+            "screen_revision": self.screen.revision,
+            "screen_step": self.screen.step,
+            "view": {
+                "xmin": self.view.xmin,
+                "ymin": self.view.ymin,
+                "xmax": self.view.xmax,
+                "ymax": self.view.ymax,
+                "zoom": self.view.zoom,
+                "step": self.view.step,
+            },
+            "click": {
+                "x": self.pointer.x,
+                "y": self.pointer.y,
+                "ready": self.pointer.ready,
+            },
             "input_prompt": self.input_prompt,
             "input_pending": len(self.input_lines),
             "locals": dict(self.locals),
@@ -1779,6 +2062,9 @@ class Machine:
             goroutines=self.goroutines,
             input_lines=self.input_lines,
             input_provider=self.input_provider,
+            screen=self.screen,
+            view=self.view,
+            pointer=self.pointer,
         )
         child.frames.append(Frame(locals=locals_, return_pc=len(self.code)))
         child.pc = function.entry_pc
@@ -1888,10 +2174,68 @@ class Machine:
             if goroutine.thread is not None:
                 goroutine.thread.join(timeout=1.0)
 
+    # -- чтение состояния экрана и вида --------------------------------
+
+    def _screen_width(self) -> int:
+        return self.screen.width
+
+    def _screen_height(self) -> int:
+        return self.screen.height
+
+    def _view_xmin(self) -> float:
+        return float(self.view.xmin)
+
+    def _view_ymin(self) -> float:
+        return float(self.view.ymin)
+
+    def _view_xmax(self) -> float:
+        return float(self.view.xmax)
+
+    def _view_ymax(self) -> float:
+        return float(self.view.ymax)
+
+    def _view_zoom(self) -> float:
+        return float(self.view.zoom)
+
+    def _view_step(self) -> int:
+        return int(self.view.step)
+
+    def _click_x(self) -> float:
+        return float(self.pointer.x)
+
+    def _click_y(self) -> float:
+        return float(self.pointer.y)
+
+    def _click_ready(self) -> int:
+        return 1 if self.pointer.ready else 0
+
     def _draw(self, name: str, args: list) -> None:
         """Выполнить команду рисования и записать её для GUI."""
+        if name == "screen":
+            width = _as_int(args[0], "ширина экрана")
+            height = _as_int(args[1], "высота экрана")
+            self.screen.resize(width, height)
+            # Смена разрешения начинает кадр заново: старый векторный
+            # оверлей к новым координатам уже не относится.
+            self.drawings.clear()
+            self.pen_color = DEFAULT_COLOR
+            self.pen_width = DEFAULT_LINEWIDTH
+            return
+        if name == "pixel":
+            x = _as_number(args[0], "координата x")
+            y = _as_number(args[1], "координата y")
+            color = args[2]
+            if not isinstance(color, str):
+                raise CompileRuntimeError("pixel: цвет должен быть строкой")
+            rgb = self._pixel_color_cache.get(color)
+            if rgb is None:
+                rgb = parse_pixel_color(color)
+                self._pixel_color_cache[color] = rgb
+            self.screen.set_pixel(int(x), int(y), rgb)
+            return
         if name == "clear":
             self.drawings.append({"op": "clear"})
+            self.screen.clear()
             self.pen_color = DEFAULT_COLOR
             self.pen_width = DEFAULT_LINEWIDTH
             return

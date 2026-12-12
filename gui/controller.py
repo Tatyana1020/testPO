@@ -1,13 +1,25 @@
 from __future__ import annotations
 
+import threading
+import time
+from collections.abc import Callable
+
 from stack_compiler import (
     SCREEN_HEIGHT,
     SCREEN_WIDTH,
     CompileError,
     Machine,
+    Pointer,
+    ScreenBuffer,
+    Viewport,
     compile_expression,
     compile_program,
 )
+
+#: Проход рендера может быть длинным: обычный лимит в 1 млн шагов здесь
+#: только мешает. Отмена и предельное время защищают от зависания.
+RENDER_MAX_STEPS = 500_000_000
+RENDER_MAX_SECONDS = 300.0
 
 
 def format_instruction(instruction: tuple) -> str:
@@ -33,6 +45,24 @@ class DebugSession:
         self.dirty = True
         self.drawings_generation = 0
         self._skip_breakpoint: int | None = None
+        # Экран и вид переживают перекомпиляцию: GUI читает буфер даже
+        # между запусками, а рендер-задача меняет viewport.
+        self.screen = ScreenBuffer(SCREEN_WIDTH, SCREEN_HEIGHT)
+        self.view = Viewport()
+        self.pointer = Pointer()
+
+    def reset_view(self) -> None:
+        """Вернуть начальный вид Мандельброта, страйд 1 и точку клика."""
+        self.view.reset()
+        self.pointer.reset()
+
+    @property
+    def screen_revision(self) -> int:
+        return self.screen.revision
+
+    @property
+    def screen_ready(self) -> bool:
+        return self.screen.pixels is not None
 
     @property
     def lines(self) -> list[int]:
@@ -136,6 +166,8 @@ class DebugSession:
         self.dirty = True
         self.compile_error = None
         self.drawings_generation += 1
+        self.screen.clear()
+        self.screen.step = 1
 
     def compile(self, source: str | None = None, mode: str | None = None) -> bool:
         if source is not None:
@@ -146,6 +178,8 @@ class DebugSession:
         self.compile_error = None
         self.trace.clear()
         self._skip_breakpoint = None
+        self.screen.clear()
+        self.screen.step = 1
         try:
             if self.mode == "expression":
                 code = compile_expression(self.source)
@@ -159,7 +193,12 @@ class DebugSession:
             return False
 
         self.code = code
-        self.machine = Machine(code)
+        self.machine = Machine(
+            code,
+            screen=self.screen,
+            view=self.view,
+            pointer=self.pointer,
+        )
         self.dirty = False
         return True
 
@@ -258,3 +297,99 @@ class DebugSession:
             if not self.step():
                 break
         return self.machine.result
+
+
+class RenderTask:
+    """Один проход отрисовки в фоне.
+
+    В отличие от ``App``-раннера, задача живёт вне Tk: она просто шагает
+    машину, пока проход не закончится, не истечёт время или её не отменят.
+    GUI запускает проходы 16 → 8 → 4 → 2 → 1 и показывает буфер между ними.
+    """
+
+    def __init__(
+        self,
+        session: DebugSession,
+        step: int = 1,
+        on_done: Callable[["RenderTask"], None] | None = None,
+        max_steps: int = RENDER_MAX_STEPS,
+        max_seconds: float = RENDER_MAX_SECONDS,
+        preserve: bool = False,
+    ) -> None:
+        self.session = session
+        self.step = max(1, int(step))
+        self.on_done = on_done
+        self.max_steps = max_steps
+        self.max_seconds = max_seconds
+        #: Уточняющий проход поверх уже нарисованного превью.
+        self.preserve = preserve
+        self.done = False
+        self.cancelled = False
+        self.error: str | None = None
+        self.steps = 0
+        self._cancel_event = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def cancel(self, wait: bool = True) -> None:
+        self._cancel_event.set()
+        self.cancelled = True
+        thread = self._thread
+        if (
+            wait
+            and thread is not None
+            and thread.is_alive()
+            and thread is not threading.current_thread()
+        ):
+            thread.join(timeout=5.0)
+
+    def _run(self) -> None:
+        session = self.session
+        machine = session.machine
+        try:
+            if machine is None:
+                self.error = "Нет скомпилированной программы"
+                return
+            # Каждый проход — с чистого листа: программа заново вызовет
+            # screen() и заполнит буфер с новым страйдом. Уточняющий проход
+            # (preserve) оставляет пиксели предыдущего, чтобы не мигать.
+            session.view.step = self.step
+            session.screen.step = self.step
+            session.screen.preserve_on_resize = self.preserve
+            machine.reset()
+            machine.max_steps = max(machine.max_steps, self.max_steps)
+            deadline = time.monotonic() + self.max_seconds
+            # Проверяем отмену и время не на каждой инструкции: у машины
+            # их сотни миллионов, и лишний вызов time.monotonic заметен.
+            check_interval = 4096
+            remaining = check_interval
+            while True:
+                if remaining <= 0:
+                    remaining = check_interval
+                    if self._cancel_event.is_set():
+                        break
+                    if time.monotonic() > deadline:
+                        self.error = "Рендер: превышено время прохода"
+                        break
+                remaining -= 1
+                if not machine.step():
+                    break
+            if machine.status == "finished" and not self._cancel_event.is_set():
+                machine.join_goroutines()
+                if machine.error is not None:
+                    self.error = str(machine.error)
+        except Exception as error:  # защита фонового потока
+            self.error = str(error)
+        finally:
+            self.steps = machine.steps if machine is not None else 0
+            if machine is not None and machine.error is not None:
+                self.error = self.error or str(machine.error)
+            session.screen.preserve_on_resize = False
+            session.screen.step = self.step
+            session.screen.revision += 1
+            self.done = True
+            if self.on_done is not None:
+                self.on_done(self)
